@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>رفيق</title>
+<link rel="manifest" href="manifest.json">
+<style>
+:root{--bg:#f4f5fb;--card:#fff;--ink:#1b1d3a;--me:#4b45c6;color-scheme:light dark}
+@media (prefers-color-scheme:dark){:root{--bg:#10111f;--card:#1d1f36;--ink:#eceefe;--me:#6a63e8}}
+*{box-sizing:border-box}
+body{margin:0;height:100dvh;display:flex;flex-direction:column;background:var(--bg);color:var(--ink);font:16px/1.7 system-ui,sans-serif}
+header,form{display:flex;flex-wrap:wrap;gap:8px;padding:10px}
+select,button,textarea{font:inherit;border:0;border-radius:14px;padding:10px 14px;background:var(--card);color:var(--ink)}
+select,textarea{flex:1;min-width:0}
+button.main{background:var(--me);color:#fff}
+button:disabled{opacity:.5}
+small{width:100%}
+#log{flex:1;overflow:auto;padding:10px;display:flex;flex-direction:column;gap:8px}
+.m{max-width:88%;padding:8px 14px;border-radius:16px;background:var(--card);white-space:pre-wrap;overflow-wrap:anywhere;align-self:flex-end}
+.user{background:var(--me);color:#fff;align-self:flex-start}
+</style>
+</head>
+<body>
+<header>
+<select id="model" aria-label="النموذج"></select>
+<button id="load" class="main" disabled>تشغيل</button>
+<button id="clear">مسح</button>
+<small id="status">جارٍ التجهيز…</small>
+</header>
+<main id="log"></main>
+<form id="form">
+<textarea id="input" rows="2" dir="auto" placeholder="اكتب رسالتك"></textarea>
+<button id="send" class="main" disabled>إرسال</button>
+</form>
+<script type="module">
+const $ = id => document.getElementById(id);
+const say = t => $('status').textContent = t;
+let lib, engine, busy = false, history = [];
+try { history = JSON.parse(localStorage.getItem('chat')) || []; } catch {}
+const save = () => { try { localStorage.setItem('chat', JSON.stringify(history)); } catch {} };
+function bubble(role, text){
+  const d = document.createElement('div');
+  d.className = 'm ' + role; d.dir = 'auto'; d.textContent = text;
+  $('log').append(d); d.scrollIntoView();
+  return d;
+}
+history.forEach(m => bubble(m.role, m.content));
+function ui(){
+  $('load').disabled = busy || !lib;
+  $('clear').disabled = busy;
+  $('send').disabled = !engine;
+  $('send').textContent = busy && engine ? 'إيقاف' : 'إرسال';
+}
+async function init(){
+  if ('serviceWorker' in navigator){
+    await navigator.serviceWorker.register('sw.js');
+    if (!navigator.serviceWorker.controller)
+      await new Promise(r => navigator.serviceWorker.addEventListener('controllerchange', r, {once:true}));
+  }
+  navigator.storage?.persist?.();
+  const gpu = await navigator.gpu?.requestAdapter();
+  if (!gpu) return say('متصفحك أو هاتفك لا يدعم WebGPU. استخدم تطبيق PocketPal بدلًا منه.');
+  lib = await import('https://cdn.jsdelivr.net/npm/@mlc-ai/web-llm@0.2.79/+esm');
+  lib.prebuiltAppConfig.model_list
+    .filter(m => /(Qwen|Llama|gemma|SmolLM).*(Instruct|-it-|Qwen3)/i.test(m.model_id)
+      && m.vram_required_MB < 2500
+      && (m.required_features || []).every(f => gpu.features.has(f)))
+    .sort((a,b) => a.vram_required_MB - b.vram_required_MB)
+    .forEach(m => $('model').add(new Option(m.model_id.replace(/-MLC.*/,''), m.model_id)));
+  try { const last = localStorage.getItem('model'); if (last) $('model').value = last; } catch {}
+  say('اختر نموذجًا واضغط «تشغيل».');
+  ui();
+}
+$('load').onclick = async () => {
+  busy = true; const old = engine; engine = null; ui();
+  try {
+    await old?.unload();
+    engine = await lib.CreateMLCEngine($('model').value, {initProgressCallback: p => say(p.text)});
+    try { localStorage.setItem('model', $('model').value); } catch {}
+    say('جاهز.');
+  } catch(e) { say('تعذّر التشغيل، جرّب نموذجًا أصغر. ' + e.message); }
+  busy = false; ui();
+};
+$('form').onsubmit = async e => {
+  e.preventDefault();
+  if (busy) return engine.interruptGenerate();
+  const text = $('input').value.trim();
+  if (!text) return;
+  $('input').value = '';
+  bubble('user', text);
+  history.push({role:'user', content:text}); save();
+  const out = bubble('assistant', '…');
+  busy = true; ui();
+  let a = '';
+  try {
+    const stream = await engine.chat.completions.create({
+      messages: [{role:'system', content:'أنت مساعد مفيد. أجب باختصار وبلغة المستخدم.'}, ...history.slice(-7)],
+      stream: true, max_tokens: 500,
+      ...($('model').value.includes('Qwen3') && {extra_body:{enable_thinking:false}})
+    });
+    for await (const c of stream){
+      a += c.choices[0]?.delta?.content || '';
+      out.textContent = a.replace(/<think>\s*<\/think>\s*/,'');
+      out.scrollIntoView(false);
+    }
+    history.push({role:'assistant', content:out.textContent}); save();
+  } catch(err) { history.pop(); save(); out.textContent = 'حدث خطأ: ' + err.message; }
+  busy = false; ui();
+};
+$('clear').onclick = () => { history = []; save(); $('log').textContent = ''; };
+init().catch(e => say('تعذّر التجهيز. ' + e.message));
+</script>
+</body>
+</html>
